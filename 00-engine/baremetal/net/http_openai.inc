@@ -3443,7 +3443,11 @@ http_try_handle:
     jne .bad_req
 
     lea rdi,[rsp+48]
+%ifdef NET_WG
+    NET_WG_LOCAL_IP esi,[rbx+TCB_RIP]   ; Host: our address as this peer reaches it
+%else
     mov esi,[net_ip]
+%endif
     call net_fmt_ip
     mov dword [rax],':808'
     mov word [rax+4],'0'

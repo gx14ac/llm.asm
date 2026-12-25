@@ -138,6 +138,9 @@ net_ipv4_rx:
     mov ebx,[r13+16]                    ; dst_ip (NBO)
     movzx ecx,byte [r13+9]              ; proto
     xor r8d,r8d                         ; r8d = 1 if unicast match to [net_ip]
+%ifdef NET_WG
+    NET_WG_RX                           ; kernel/wgnet: the tunnel interface
+%endif
     mov eax,[net_ip]
     test eax,eax
     jz .no_ip_yet
@@ -213,6 +216,9 @@ net_ipv4_rx:
 .do_tcp:
     test r8d,r8d                        ; TCP strictly unicast to our IP
     jz .done
+%ifdef NET_WG_ONLY
+    NET_WG_TCP_GATE
+%endif
     call net_tcp_rx
 
 .done:
@@ -242,6 +248,9 @@ net_ipv4_send:
     mov r13d,esi                        ; proto
     mov r14,rdx                         ; payload
     mov r15d,ecx                        ; payload_len
+%ifdef NET_WG
+    NET_WG_ROUTE
+%endif
 
     ; Resolve destination Ethernet MAC
     test r8,r8
@@ -286,7 +295,11 @@ net_ipv4_send:
     mov byte [rbx+8],64                 ; TTL
     mov [rbx+9],r13b                    ; Protocol
     mov word [rbx+10],0                 ; Checksum = 0 before compute
+%ifdef NET_WG
+    NET_WG_LOCAL_IP eax,r12d
+%else
     mov eax,[net_ip]
+%endif
     mov [rbx+12],eax                    ; Src IP
     mov [rbx+16],r12d                   ; Dst IP
 
@@ -300,6 +313,9 @@ net_ipv4_send:
     mov rsi,r14
     mov ecx,r15d
     rep movsb
+%ifdef NET_WG
+    NET_WG_OUTPUT
+%endif
 
     ; Send Ethernet II frame
     mov rdi,rsp                         ; dst_mac

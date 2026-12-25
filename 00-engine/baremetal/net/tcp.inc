@@ -115,7 +115,11 @@ tcp_send_raw:
 
 .cksum:
     lea r8d,[r15d+r14d]                 ; total TCP segment bytes
+%ifdef NET_WG
+    NET_WG_LOCAL_IP edi,r12d
+%else
     mov edi,[net_ip]
+%endif
     mov esi,r12d
     mov dl,IP_PROTO_TCP
     mov rcx,rbx
@@ -415,7 +419,11 @@ net_tcp_rx:
 
     ; Verify TCP checksum
     mov edi,[rsp+0]                     ; src_ip
+%ifdef NET_WG
+    NET_WG_LOCAL_IP esi,edi
+%else
     mov esi,[net_ip]                    ; dst_ip
+%endif
     mov dl,IP_PROTO_TCP
     mov rcx,r12
     mov r8d,r13d

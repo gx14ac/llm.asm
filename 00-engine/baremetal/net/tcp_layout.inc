@@ -3,7 +3,9 @@
 %define TCP_TCB_SIZE        64
 %define TCP_RX_BUF_CAP      24576       ; 24 KiB per connection (fits multi-turn JSON)
 %define TCP_TX_BUF_CAP      16384       ; 16 KiB sliding TX retransmit window
+%ifndef TCP_MSS                         ; an image with a tunnel defines a smaller one
 %define TCP_MSS             1400        ; safe max payload per TX segment
+%endif
 
 ; TCP states
 %define TCP_CLOSED          0

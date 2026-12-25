@@ -52,7 +52,11 @@ net_udp_send:
     rep movsb
 
     ; Compute UDP checksum with IPv4 pseudo-header (RFC 768: 0 -> 0xFFFF)
+%ifdef NET_WG
+    NET_WG_LOCAL_IP edi,r12d
+%else
     mov edi,[net_ip]
+%endif
     mov esi,r12d
     mov dl,IP_PROTO_UDP
     mov rcx,rbx
@@ -96,6 +100,9 @@ net_udp_rx:
     rol r8w,8                           ; src_port
     movzx r9d,word [rdx+2]
     rol r9w,8                           ; dst_port
+%ifdef NET_WG
+    NET_WG_UDP
+%endif
     cmp r9d,DHCP_PORT_CLIENT
     jne .ret
     cmp r8d,DHCP_PORT_SERVER

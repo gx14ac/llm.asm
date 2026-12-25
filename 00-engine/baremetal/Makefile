@@ -218,6 +218,9 @@ $(BMNET)/BOOTX64.EFI: bmnet.asm efi_header.inc hal/net_ops.inc $(wildcard driver
 
 .PRECIOUS: build/%/optical/esp.img build/%/optical/ipxe.flag
 
+# bmnet with a WireGuard interface: bmnet-wg, bmnet-wg-test.
+include kernel/wgnet/wgnet.mk
+
 # M4b model loader (bmload.asm): GGUF over HTTP into RAM, sha256, upstream parser.
 BMLOAD_SERVER ?= 10.0.2.2:8471
 BMLOAD_FILES ?= $(HOME)/models/Qwen3-0.6B-Q8_0.gguf $(HOME)/models/Qwen3.5-35B-A3B-Q4_K_M.gguf

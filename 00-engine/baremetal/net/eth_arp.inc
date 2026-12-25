@@ -698,6 +698,11 @@ net_poll_rx_only:
     inc ebx
     jmp .lp
 .done:
+%ifdef NET_WG
+    ; kernel/wgnet: run the tunnel wherever frames are polled, so that a
+    ; sender waiting for ACKs (tcp_send) still sees them arrive through it.
+    call wg_poll
+%endif
     pop r15
     pop r14
     pop r13

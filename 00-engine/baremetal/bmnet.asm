@@ -16,6 +16,12 @@
 ; Build: make bmnet (from 00-engine/baremetal).
 
 %include "efi_header.inc"
+%ifdef NET_WG
+; A TCP segment must fit the tunnel: its MTU of 1420 less the IPv4 and TCP
+; headers.
+%define TCP_MSS 1380
+%include "kernel/wgnet/wgnet_hooks.inc"
+%endif
 %include "net/tcp_layout.inc"
 
 %define ST_CON_IN 48
@@ -74,6 +80,9 @@ efi_call:
 %include "net/udp_dhcp.inc"
 %include "net/tcp.inc"
 %include "net/http_openai.inc"
+%ifdef NET_WG
+%include "kernel/wgnet/wgnet.inc"
+%endif
 
 entry:
     push rbx
@@ -115,6 +124,9 @@ entry:
     call net_stack_init
     test eax,eax
     jz .hold
+%ifdef NET_WG
+    call wg_start                       ; without the tunnel the image still serves
+%endif
     lea rdi,[mock_generate]
     call http_register_engine
     say k_serving
@@ -125,6 +137,9 @@ entry:
     jmp $                               ; QEMU-only: the watchdog must reset
 %endif
     call serve
+%ifdef NET_WG
+    call wg_stop
+%endif
     call net_snp_shutdown
     jmp .reset
 .hold:
@@ -567,6 +582,9 @@ K_MOCK_PREFIX_LEN equ $-k_mock_prefix
 %include "drivers/net_snp/snp_data.inc"
 %include "net/net_data.inc"
 %include "net/web_ui.inc"
+%ifdef NET_WG
+%include "kernel/wgnet/wgnet_data.inc"
+%endif
 align 512, db 0
 data_end:
 absolute data_end
@@ -587,5 +605,8 @@ digits: resb 24
 wide: resw WIDE_CHARS
 %include "drivers/net_snp/snp_state.inc"
 %include "net/net_state.inc"
+%ifdef NET_WG
+%include "kernel/wgnet/wgnet_state.inc"
+%endif
 reserve_align 4096
 virtual_end:
