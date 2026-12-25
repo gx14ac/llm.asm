@@ -7,7 +7,11 @@
  *   1. completes a handshake (the image initiates; this end only listens),
  *   2. answers an ICMP echo sent to its tunnel address,
  *   3. serves HTTP on port 8080 of its tunnel address (GET /v1/models over
- *      a TCP connection made by hand, a few segments long).
+ *      a TCP connection made by hand, a few segments long),
+ *   4. lets this end, its control peer, read the device's state and change
+ *      its peers: a second peer with new keys is added, handshakes from
+ *      another socket and pings from 10.77.0.3, and is removed again. A set
+ *      of the private key is refused.
  *
  *   wg_peer genconf <guest.conf> <peer.state> [<udp port>]
  *       New keys for both ends. Writes the image's wg.conf (it holds the
@@ -18,6 +22,8 @@
  *
  * Addresses: the image is 10.77.0.2/24, this end 10.77.0.1, and the image
  * reaches this end at 10.0.2.2 (the host, as QEMU's user network shows it).
+ * The second peer reaches the image at 127.0.0.1:51820, which QEMU must
+ * forward to the guest's UDP port 51820.
  *
  * Builds against a hosted noisetun (libwireguard.a) and libsodium.
  */
@@ -39,10 +45,14 @@
 
 #define GUEST_IP 0x0a4d0002u /* 10.77.0.2 */
 #define PEER_IP  0x0a4d0001u /* 10.77.0.1 */
+#define PEER2_IP 0x0a4d0003u /* 10.77.0.3 */
 #define HTTP_PORT 8080
 #define OUR_PORT  40000
+#define CTL_PORT  51821
 
+/* The end that packets are sent from and read at: its TUN and address. */
 static wg_channel_tun_t *g_tun;
+static uint32_t g_self = PEER_IP;
 
 static void log_line(void *ctx, wg_log_level_t level, const char *fmt, ...)
 {
@@ -104,7 +114,7 @@ static size_t ip_finish(uint8_t *pkt, uint8_t proto, size_t n)
     put16(pkt + 4, id++);
     pkt[8] = 64;
     pkt[9] = proto;
-    put32(pkt + 12, PEER_IP);
+    put32(pkt + 12, g_self);
     put32(pkt + 16, GUEST_IP);
     put16(pkt + 10, fold(sum16(pkt, 20, 0)));
     return 20 + n;
@@ -131,7 +141,7 @@ static uint8_t *recv_ip(uint8_t proto, size_t *len, time_t deadline)
         if (err != WG_OK)
             continue;
         if (*len >= 20 && (pkt[0] >> 4) == 4 && pkt[9] == proto &&
-            get32(pkt + 12) == GUEST_IP && get32(pkt + 16) == PEER_IP)
+            get32(pkt + 12) == GUEST_IP && get32(pkt + 16) == g_self)
             return pkt;
         free(pkt);
     }
@@ -141,7 +151,7 @@ static uint8_t *recv_ip(uint8_t proto, size_t *len, time_t deadline)
  * Checks
  * ──────────────────────────────────────── */
 
-static bool check_ping(void)
+static bool check_ping(const char *who)
 {
     uint8_t pkt[64];
     uint8_t *icmp = pkt + 20;
@@ -165,7 +175,8 @@ static bool check_ping(void)
     bool ok = len == 20 + n && r[20] == 0 && memcmp(r + 24, icmp + 4, n - 4) == 0 &&
               fold(sum16(r + 20, len - 20, 0)) == 0;
     free(r);
-    printf("%s ping: echo reply from 10.77.0.2 through the tunnel\n", ok ? "PASS" : "FAIL");
+    printf("%s ping%s: echo reply from 10.77.0.2 through the tunnel\n", ok ? "PASS" : "FAIL",
+           who);
     return ok;
 }
 
@@ -188,7 +199,7 @@ static void send_tcp(uint32_t seq, uint32_t ack, uint8_t flags, const void *data
     put16(tcp + 14, 65535);
     if (n)
         memcpy(tcp + 20, data, n);
-    put32(pseudo, PEER_IP);
+    put32(pseudo, g_self);
     put32(pseudo + 4, GUEST_IP);
     pseudo[8] = 0;
     pseudo[9] = 6;
@@ -236,7 +247,7 @@ static bool check_http(const char *token)
         uint32_t their_seq = get32(tcp + 4);
         uint8_t pseudo[12];
         put32(pseudo, GUEST_IP);
-        put32(pseudo + 4, PEER_IP);
+        put32(pseudo + 4, g_self);
         pseudo[8] = 0;
         pseudo[9] = 6;
         put16(pseudo + 10, (uint16_t)(total - ihl));
@@ -291,6 +302,148 @@ static bool check_http(const char *token)
     return ok;
 }
 
+/* One control request and its answer (NUL-terminated in reply). Repeats
+ * the request if no answer comes: a datagram may be lost. */
+static bool control(const char *request, char *reply, size_t cap)
+{
+    static uint16_t port = 41000;
+    size_t n = strlen(request);
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint8_t pkt[1500];
+        uint8_t *udp = pkt + 20;
+        uint8_t pseudo[12];
+
+        port++;
+        put16(udp, port);
+        put16(udp + 2, CTL_PORT);
+        put16(udp + 4, (uint16_t)(8 + n));
+        put16(udp + 6, 0);
+        memcpy(udp + 8, request, n);
+        put32(pseudo, g_self);
+        put32(pseudo + 4, GUEST_IP);
+        pseudo[8] = 0;
+        pseudo[9] = 17;
+        put16(pseudo + 10, (uint16_t)(8 + n));
+        put16(udp + 6, fold(sum16(udp, 8 + n, sum16(pseudo, 12, 0))));
+        send_ip(pkt, ip_finish(pkt, 17, 8 + n));
+
+        for (time_t deadline = time(NULL) + 4;;) {
+            size_t len;
+            uint8_t *r = recv_ip(17, &len, deadline);
+            if (!r)
+                break;
+            size_t ihl = (size_t)(r[0] & 15) * 4;
+            uint8_t *u = r + ihl;
+            size_t ulen = (size_t)u[4] << 8 | u[5];
+            bool ours = len >= ihl + 8 && ulen >= 8 && ihl + ulen <= len &&
+                        (u[0] << 8 | u[1]) == CTL_PORT && (u[2] << 8 | u[3]) == port;
+            if (ours && ulen - 8 < cap) {
+                memcpy(reply, u + 8, ulen - 8);
+                reply[ulen - 8] = '\0';
+                free(r);
+                return true;
+            }
+            free(r);
+        }
+    }
+    reply[0] = '\0';
+    return false;
+}
+
+static void hex32(char out[65], const uint8_t in[32]);
+static void log_line(void *ctx, wg_log_level_t level, const char *fmt, ...);
+
+/* guest_pub: the image's public key in hex. */
+static bool check_control(const char *guest_pub)
+{
+    char reply[2048], req[512], pub2[65], sec2[65];
+    uint8_t sk[32], pk[32];
+    bool ok = true;
+
+    /* Read the state: our own key is listed, the private key is not. */
+    bool got = control("get=1\n\n", reply, sizeof(reply));
+    bool pass = got && strstr(reply, "errno=0\n") && strstr(reply, "allowed_ip=10.77.0.1/32") &&
+                !strstr(reply, "private_key");
+    printf("%s control get: the device's state, without its private key\n",
+           pass ? "PASS" : "FAIL");
+    ok = ok && pass;
+
+    /* What may not be set from outside. */
+    got = control("set=1\nprivate_key="
+                  "0000000000000000000000000000000000000000000000000000000000000001\n\n",
+                  reply, sizeof(reply));
+    pass = got && strcmp(reply, "errno=-1\n\n") == 0;
+    printf("%s control set private_key: refused (%s)\n", pass ? "PASS" : "FAIL",
+           got ? strtok(reply, "\n") : "no answer");
+    ok = ok && pass;
+
+    /* A second peer, with keys the image has never seen. */
+    crypto_box_keypair(pk, sk);
+    hex32(pub2, pk);
+    hex32(sec2, sk);
+    snprintf(req, sizeof(req), "set=1\npublic_key=%s\nallowed_ip=10.77.0.3/32\n\n", pub2);
+    got = control(req, reply, sizeof(reply));
+    pass = got && strcmp(reply, "errno=0\n\n") == 0;
+    printf("%s control set: second peer added\n", pass ? "PASS" : "FAIL");
+    ok = ok && pass;
+    if (!pass)
+        return false;
+
+    /* It connects from its own socket and pings from its own address. */
+    wg_channel_tun_t *tun1 = g_tun, *tun2;
+    wg_std_bind_t *bind2;
+    wg_device_t *dev2;
+    char cfg[512];
+    int n = snprintf(cfg, sizeof(cfg),
+                     "private_key=%s\npublic_key=%s\nendpoint=127.0.0.1:51820\n"
+                     "allowed_ip=10.77.0.2/32\npersistent_keepalive_interval=1\n",
+                     sec2, guest_pub);
+    if (wg_channel_tun_create(&tun2, WG_DEFAULT_MTU) != WG_OK ||
+        wg_std_bind_new(&bind2) != WG_OK)
+        return false;
+    wg_tun_ops_t tun_ops = wg_channel_tun_ops(tun2);
+    wg_bind_ops_t bind_ops = wg_std_bind_ops(bind2);
+    wg_logger_t logger = {.log = log_line};
+    if (wg_device_new(&dev2, &tun_ops, &bind_ops, &logger) != WG_OK ||
+        wg_uapi_set(dev2, cfg, (size_t)n) != WG_OK || wg_device_up(dev2) != WG_OK) {
+        printf("FAIL second peer: could not start its device\n");
+        return false;
+    }
+    bool shook = false;
+    for (time_t end = time(NULL) + 30; time(NULL) < end && !shook;) {
+        wg_peer_stats_t st[4];
+        size_t count = 4;
+        if (wg_device_get_peer_stats(dev2, st, &count) == WG_OK && count > 0 &&
+            st[0].last_handshake_sec > 0)
+            shook = true;
+        else
+            usleep(200000);
+    }
+    printf("%s second peer: handshake\n", shook ? "PASS" : "FAIL");
+    g_tun = tun2;
+    g_self = PEER2_IP;
+    pass = shook && check_ping(" from the second peer (10.77.0.3)");
+    /* It is a peer, but not the control peer: its requests get no answer. */
+    bool answered = shook && control("get=1\n\n", reply, sizeof(reply));
+    printf("%s control from the second peer: %s\n", shook && !answered ? "PASS" : "FAIL",
+           answered ? "answered" : "no answer");
+    pass = pass && !answered;
+    g_tun = tun1;
+    g_self = PEER_IP;
+    ok = ok && pass;
+    wg_device_close(dev2);
+
+    /* And is removed again. */
+    snprintf(req, sizeof(req), "set=1\npublic_key=%s\nremove=true\n\n", pub2);
+    got = control(req, reply, sizeof(reply));
+    pass = got && strcmp(reply, "errno=0\n\n") == 0;
+    got = control("get=1\n\n", reply, sizeof(reply));
+    pass = pass && got && strstr(reply, "errno=0\n") && !strstr(reply, pub2);
+    printf("%s control set: second peer removed\n", pass ? "PASS" : "FAIL");
+    return ok && pass;
+}
+
 /* ────────────────────────────────────────
  * Commands
  * ──────────────────────────────────────── */
@@ -316,6 +469,7 @@ static int genconf(const char *conf_path, const char *state_path, int port)
     fprintf(f,
             "# wgnet test configuration; written by wg_peer genconf\n"
             "address=10.77.0.2/24\n"
+            "control_peer=10.77.0.1\n"
             "private_key=%s\n"
             "listen_port=51820\n"
             "public_key=%s\n"
@@ -374,8 +528,14 @@ static int run(const char *state_path, int wait_s, const char *token)
             usleep(200000);
     }
     printf("%s handshake\n", shook ? "PASS" : "FAIL");
-    bool ok = shook && check_ping();
+    char guest_pub[65] = "";
+    const char *pk = strstr(cfg, "public_key=");
+    if (pk)
+        snprintf(guest_pub, sizeof(guest_pub), "%.64s", pk + 11);
+
+    bool ok = shook && check_ping("");
     ok = ok && check_http(token);
+    ok = ok && check_control(guest_pub);
     fflush(stdout);
     wg_device_close(dev);
     return ok ? 0 : 1;

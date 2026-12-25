@@ -9,6 +9,10 @@
  *   ip_out   IP packets the stack routed into the tunnel       -> TUN read
  *   ip_in    IP packets WireGuard decrypted                    -> the stack
  *
+ * One kind of packet does not reach the stack: a control request, by which
+ * one trusted peer changes the device's peers while it runs (see "Control"
+ * below).
+ *
  * noisetun's threads are fibers (WG_PLATFORM_COOP): they run only inside
  * wgnet_poll(), which the stack calls from its polling loop. Nothing here
  * is safe to call from an interrupt handler.
@@ -105,6 +109,13 @@ typedef struct {
 
 static pktq_t g_udp_in, g_ip_out, g_ip_in;
 
+/* Control requests wait here for wgnet_poll: they were taken out of
+ * WireGuard's receive fiber, which must not reconfigure the device it is
+ * running in. */
+#define CTL_SLOTS 8
+static pkt_t g_ctl[CTL_SLOTS];
+static uint32_t g_ctl_head, g_ctl_tail;
+
 static bool q_push(pktq_t *q, const void *data, uint32_t len, uint32_t ip, uint16_t port)
 {
     if (len == 0 || len > PKT_CAP || q->tail - q->head == Q_SLOTS) {
@@ -137,6 +148,8 @@ static bool g_closed;
 static bool g_bring_up; /* wg_device_up is still to be called */
 static bool g_verbose;
 static uint16_t g_port;
+static uint32_t g_ctl_peer;        /* tunnel address of the control peer; 0 = none */
+static uint16_t g_ctl_port = 51821; /* UDP port of the control service */
 
 static void say(const char *fmt, ...)
 {
@@ -245,6 +258,213 @@ static uint64_t efi_time_to_epoch(const uint8_t *t)
 }
 
 /* ────────────────────────────────────────
+ * Control
+ *
+ * With control_peer= in the configuration, one peer may change the device
+ * while it runs: add, change and remove peers. It sends a UDP datagram to
+ * the tunnel address, port control_port (51821), holding a request of the
+ * cross-platform WireGuard protocol that wg(8) speaks:
+ *
+ *   set=1\n<key=value lines>\n\n      answered  errno=0\n\n
+ *   get=1\n\n                         answered  <key=value lines>errno=0\n\n
+ *
+ * The request arrives through the tunnel, so WireGuard has already checked
+ * that it comes from the peer whose allowed IPs hold the source address:
+ * only the peer that owns control_peer's address can send one. A request
+ * and its answer are one datagram each; what does not fit is an error
+ * (errno=-90), and a lost datagram is the sender's to repeat.
+ *
+ * Not to be set this way: private_key, listen_port and fwmark (errno=-1).
+ * A set that removes the control peer itself is carried out; the device
+ * then keeps running with no way to change it until the next start.
+ * ──────────────────────────────────────── */
+
+#define CTL_MAX_REPLY 1300 /* fits one tunnel packet (MTU 1420) */
+
+static uint32_t sum16(const uint8_t *p, size_t n, uint32_t acc)
+{
+    for (size_t i = 0; i + 1 < n; i += 2)
+        acc += (uint32_t)p[i] << 8 | p[i + 1];
+    if (n & 1)
+        acc += (uint32_t)p[n - 1] << 8;
+    return acc;
+}
+
+static uint16_t fold16(uint32_t acc)
+{
+    while (acc >> 16)
+        acc = (acc & 0xffff) + (acc >> 16);
+    return (uint16_t)~acc;
+}
+
+static uint32_t udp_pseudo(uint32_t src, uint32_t dst, size_t udp_len)
+{
+    uint8_t ph[12];
+    memcpy(ph, &src, 4);
+    memcpy(ph + 4, &dst, 4);
+    ph[8] = 0;
+    ph[9] = IPPROTO_UDP;
+    ph[10] = (uint8_t)(udp_len >> 8);
+    ph[11] = (uint8_t)udp_len;
+    return sum16(ph, sizeof(ph), 0);
+}
+
+/* True if pkt is a control request, which is then queued for wgnet_poll
+ * (or dropped, if eight are already waiting). */
+static bool ctl_take(const uint8_t *pkt, uint32_t len)
+{
+    uint32_t src, dst;
+
+    if (!g_ctl_peer || len < 28 || pkt[0] != 0x45 || pkt[9] != IPPROTO_UDP)
+        return false;
+    if ((pkt[6] & 0x3f) || pkt[7]) /* a fragment */
+        return false;
+    memcpy(&src, pkt + 12, 4);
+    memcpy(&dst, pkt + 16, 4);
+    if (dst != g_env.wg_ip || (pkt[22] << 8 | pkt[23]) != g_ctl_port)
+        return false;
+
+    /* Ours from here on: it never reaches the stack. */
+    size_t total = (size_t)pkt[2] << 8 | pkt[3];
+    size_t udp_len = (size_t)pkt[24] << 8 | pkt[25];
+    if (src != g_ctl_peer || total > len || udp_len < 8 || udp_len != total - 20)
+        return true;
+    if ((pkt[26] | pkt[27]) &&
+        fold16(sum16(pkt + 20, udp_len, udp_pseudo(src, dst, udp_len))) != 0)
+        return true;
+    if (g_ctl_tail - g_ctl_head == CTL_SLOTS)
+        return true;
+    pkt_t *p = &g_ctl[g_ctl_tail++ % CTL_SLOTS];
+    p->ip = src;
+    p->port = (uint16_t)(pkt[20] << 8 | pkt[21]);
+    p->len = (uint16_t)(udp_len - 8);
+    memcpy(p->data, pkt + 28, p->len);
+    return true;
+}
+
+static void ctl_reply(const pkt_t *req, const char *body, size_t n)
+{
+    uint8_t out[28 + CTL_MAX_REPLY + 16];
+    static uint16_t id;
+
+    if (n > CTL_MAX_REPLY + 16)
+        return;
+    memset(out, 0, 28);
+    out[0] = 0x45;
+    out[2] = (uint8_t)((28 + n) >> 8);
+    out[3] = (uint8_t)(28 + n);
+    out[4] = (uint8_t)(++id >> 8);
+    out[5] = (uint8_t)id;
+    out[6] = 0x40; /* don't fragment */
+    out[8] = 64;
+    out[9] = IPPROTO_UDP;
+    memcpy(out + 12, &g_env.wg_ip, 4);
+    memcpy(out + 16, &req->ip, 4);
+    uint16_t c = fold16(sum16(out, 20, 0));
+    out[10] = (uint8_t)(c >> 8);
+    out[11] = (uint8_t)c;
+    out[20] = (uint8_t)(g_ctl_port >> 8);
+    out[21] = (uint8_t)g_ctl_port;
+    out[22] = (uint8_t)(req->port >> 8);
+    out[23] = (uint8_t)req->port;
+    out[24] = (uint8_t)((8 + n) >> 8);
+    out[25] = (uint8_t)(8 + n);
+    memcpy(out + 28, body, n);
+    c = fold16(sum16(out + 20, 8 + n, udp_pseudo(g_env.wg_ip, req->ip, 8 + n)));
+    if (c == 0)
+        c = 0xffff;
+    out[26] = (uint8_t)(c >> 8);
+    out[27] = (uint8_t)c;
+    q_push(&g_ip_out, out, (uint32_t)(28 + n), 0, 0);
+}
+
+static void ctl_errno(const pkt_t *req, int code)
+{
+    char line[24];
+    int n = snprintf(line, sizeof(line), "errno=%d\n\n", code);
+    ctl_reply(req, line, (size_t)n);
+}
+
+/* True if the set body names a key that may not be changed from outside. */
+static bool ctl_forbidden(const char *body, size_t n)
+{
+    static const char *const keys[] = {"private_key=", "listen_port=", "fwmark="};
+
+    for (size_t at = 0; at < n;) {
+        size_t end = at;
+        while (end < n && body[end] != '\n')
+            end++;
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            size_t kl = strlen(keys[k]);
+            if (end - at >= kl && memcmp(body + at, keys[k], kl) == 0)
+                return true;
+        }
+        at = end + 1;
+    }
+    return false;
+}
+
+static void ctl_get(const pkt_t *req)
+{
+    static char state[8192];
+    char out[CTL_MAX_REPLY + 16];
+    size_t n = sizeof(state) - 1, used = 0;
+    int code = 0;
+
+    if (wg_uapi_get(g_dev, state, &n) != WG_OK) {
+        ctl_errno(req, -5);
+        return;
+    }
+    for (size_t at = 0; at < n;) {
+        size_t end = at;
+        while (end < n && state[end] != '\n')
+            end++;
+        size_t ll = end - at;
+        if (ll && !(ll >= 12 && memcmp(state + at, "private_key=", 12) == 0)) {
+            if (used + ll + 1 > CTL_MAX_REPLY) {
+                code = -90; /* more state than one datagram holds */
+                break;
+            }
+            memcpy(out + used, state + at, ll);
+            used += ll;
+            out[used++] = '\n';
+        }
+        at = end + 1;
+    }
+    for (volatile char *p = state; p < state + sizeof(state); p++)
+        *p = 0; /* it held the private key */
+    used += (size_t)snprintf(out + used, 16, "errno=%d\n\n", code);
+    ctl_reply(req, out, used);
+}
+
+/* Carries out the control requests that arrived. From wgnet_poll only. */
+static void ctl_run(void)
+{
+    while (g_ctl_head != g_ctl_tail) {
+        pkt_t *req = &g_ctl[g_ctl_head++ % CTL_SLOTS];
+        const char *body = (const char *)req->data;
+        size_t n = req->len;
+
+        if (n >= 6 && memcmp(body, "get=1\n", 6) == 0) {
+            ctl_get(req);
+        } else if (n >= 6 && memcmp(body, "set=1\n", 6) == 0) {
+            body += 6;
+            n -= 6;
+            if (ctl_forbidden(body, n)) {
+                ctl_errno(req, -1);
+                continue;
+            }
+            wg_error_t err = wg_uapi_set(g_dev, body, n);
+            if (err != WG_OK)
+                say("wgnet: control set refused (%d)", (int)err);
+            ctl_errno(req, err == WG_OK ? 0 : -22);
+        } else {
+            ctl_errno(req, -22);
+        }
+    }
+}
+
+/* ────────────────────────────────────────
  * TUN and bind
  * ──────────────────────────────────────── */
 
@@ -271,7 +491,11 @@ static int tun_write(void *ctx, uint8_t **bufs, const int *sizes, int count, int
     for (int i = 0; i < count; i++) {
         if (!bufs[i] || sizes[i] <= offset)
             continue;
-        q_push(&g_ip_in, bufs[i] + offset, (uint32_t)(sizes[i] - offset), 0, 0);
+        const uint8_t *pkt = bufs[i] + offset;
+        uint32_t len = (uint32_t)(sizes[i] - offset);
+        if (ctl_take(pkt, len))
+            continue;
+        q_push(&g_ip_in, pkt, len, 0, 0);
     }
     return count;
 }
@@ -374,6 +598,9 @@ static void nothing(void *ctx)
  * two lines of our own, which are taken out before noisetun sees it:
  *
  *   address=10.77.0.2/24   the tunnel address and the subnet routed to it
+ *   control_peer=10.77.0.1 the peer that may change the peers while the
+ *                          device runs (see "Control"); none if absent
+ *   control_port=51821     the UDP port it sends its requests to
  *   log=verbose            noisetun's verbose log on the console
  *
  * '#' starts a comment line.
@@ -443,6 +670,24 @@ static int parse_conf(const char *conf, size_t len)
             g_verbose = true;
             continue;
         }
+        if (n > 13 && memcmp(line, "control_peer=", 13) == 0) {
+            uint32_t mask;
+            if (!parse_address(line + 13, n - 13, &g_ctl_peer, &mask) || mask != 0xffffffffu)
+                return -1;
+            continue;
+        }
+        if (n > 13 && memcmp(line, "control_port=", 13) == 0) {
+            unsigned port = 0;
+            for (size_t i = 13; i < n; i++) {
+                if (line[i] < '0' || line[i] > '9' || port > 6553)
+                    return -1;
+                port = port * 10 + (unsigned)(line[i] - '0');
+            }
+            if (port == 0 || port > 65535)
+                return -1;
+            g_ctl_port = (uint16_t)port;
+            continue;
+        }
         if (n > 12 && memcmp(line, "listen_port=", 12) == 0) {
             unsigned port = 0;
             for (size_t i = 12; i < n; i++) {
@@ -507,6 +752,10 @@ int wgnet_init(wgnet_env_t *env)
         say("wgnet: bad configuration (address= and listen_port= are required)");
         return -1;
     }
+    if (g_ctl_peer && ((g_ctl_peer ^ g_env.wg_ip) & g_env.wg_mask)) {
+        say("wgnet: control_peer is not in the tunnel's subnet");
+        return -1;
+    }
     env->wg_port = g_env.wg_port;
 
     wg_tun_ops_t tun = {
@@ -554,7 +803,8 @@ int wgnet_init(wgnet_env_t *env)
     g_bring_up = true;
     env->wg_ip = g_env.wg_ip;
     env->wg_mask = g_env.wg_mask;
-    say("wgnet: configured, heap %lu KiB in use", (unsigned long)(wg_bare_heap_used() >> 10));
+    say("wgnet: configured%s, heap %lu KiB in use", g_ctl_peer ? ", control peer set" : "",
+        (unsigned long)(wg_bare_heap_used() >> 10));
     return 0;
 }
 
@@ -568,6 +818,7 @@ void wgnet_poll(void)
         if (err != WG_OK)
             say("wgnet: wg_device_up failed (%d); the tunnel stays down", (int)err);
     }
+    ctl_run();
     wg_coop_yield();
     wg_coop_yield();
 }

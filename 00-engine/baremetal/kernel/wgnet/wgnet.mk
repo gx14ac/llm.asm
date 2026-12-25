@@ -5,13 +5,15 @@
 # system and no C library and linked with kernel/wgnet/wgnet.c into a blob
 # the image carries.
 #
-#   make bmnet-wg WGNET_NOISETUN=<noisetun tree> WGNET_SODIUM=<libsodium tree> \
-#                 WGNET_CONF=<wg.conf>
+#   make bmnet-wg WGNET_NOISETUN=<noisetun tree> WGNET_SODIUM=<libsodium tree>
 #   make bmnet-wg-test WGNET_NOISETUN=... WGNET_SODIUM=... \
 #                 WGNET_NOISETUN_LIB=<hosted libwireguard.a>
 #
-# WGNET_CONF is described in kernel/wgnet/wgnet.c. It holds the private key
-# and is copied into the image, so keep both as you would keep the key.
+# The image reads its configuration (kernel/wgnet/wgnet.c) from
+# \EFI\NET\WG.CONF on the volume it boots from; without the file it runs
+# with the tunnel off. For media made by the rules above:
+#   mmd -i build/bmnet-wg/optical/esp.img ::/EFI/NET
+#   mcopy -i build/bmnet-wg/optical/esp.img wg.conf ::/EFI/NET/WG.CONF
 # WGNET_DEFS=-DNET_WG_ONLY answers TCP (the HTTP API) through the tunnel
 # only. Needs zig for the blob (kernel/wgnet/build.sh: WGNET_CC for another
 # toolchain); the test also needs qemu-system-x86_64, a C compiler, and
@@ -19,7 +21,6 @@
 
 WGNET_NOISETUN ?=
 WGNET_SODIUM ?=
-WGNET_CONF ?=
 WGNET_NOISETUN_LIB ?=
 WGNET_DEFS ?=
 WGNET_PEER_CFLAGS ?= $(shell pkg-config --cflags libsodium libcrypto 2>/dev/null)
@@ -46,14 +47,12 @@ $(BMNETWG)/wgnet.bin: kernel/wgnet/wgnet.c kernel/wgnet/wgnet.ld kernel/wgnet/bu
 	kernel/wgnet/build.sh $(WGNET_NOISETUN) $(WGNET_SODIUM) $(CURDIR)/$(BMNETWG)/blob
 	cp $(BMNETWG)/blob/wgnet.bin $@
 
-$(BMNETWG)/BOOTX64.EFI: $(BMNETWG_DEPS) $(BMNETWG)/wgnet.bin $(WGNET_CONF) $(BMNETWG)/nasm.flags
-	@test -n "$(WGNET_CONF)" || { echo "set WGNET_CONF (see kernel/wgnet/wgnet.mk)" >&2; exit 1; }
+$(BMNETWG)/BOOTX64.EFI: $(BMNETWG_DEPS) $(BMNETWG)/wgnet.bin $(BMNETWG)/nasm.flags
 	mkdir -p $(BMNETWG)/inc
 	cp $(BMNETWG)/wgnet.bin $(BMNETWG)/inc/wgnet.bin
-	cp $(WGNET_CONF) $(BMNETWG)/inc/wg.conf
 	nasm -Werror -DNET_WG $(WGNET_DEFS) -I$(BMNETWG)/inc/ -f bin $< -o $@
 
-# The test makes its own keys and its own image.
+# The test makes its own keys.
 $(BMNETWG_TEST)/wg_peer: kernel/wgnet/tests/wg_peer.c $(WGNET_NOISETUN_LIB)
 	@test -n "$(WGNET_NOISETUN_LIB)" || \
 	  { echo "set WGNET_NOISETUN_LIB to a hosted noisetun build's libwireguard.a" >&2; exit 1; }
@@ -61,10 +60,7 @@ $(BMNETWG_TEST)/wg_peer: kernel/wgnet/tests/wg_peer.c $(WGNET_NOISETUN_LIB)
 	$(CC) -O2 -Wall -Wextra -I$(WGNET_NOISETUN)/include -I$(WGNET_NOISETUN)/src \
 	  $(WGNET_PEER_CFLAGS) -o $@ $< $(WGNET_NOISETUN_LIB) $(WGNET_PEER_LIBS)
 
-bmnet-wg-test: $(BMNETWG)/wgnet.bin $(BMNETWG_TEST)/wg_peer $(BMNETWG_DEPS)
-	mkdir -p $(BMNETWG_TEST)/inc
-	$(BMNETWG_TEST)/wg_peer genconf $(BMNETWG_TEST)/inc/wg.conf $(BMNETWG_TEST)/peer.state
-	cp $(BMNETWG)/wgnet.bin $(BMNETWG_TEST)/inc/wgnet.bin
-	nasm -Werror -DNET_WG $(WGNET_DEFS) -I$(BMNETWG_TEST)/inc/ -f bin bmnet.asm -o $(BMNETWG_TEST)/BOOTX64.EFI
-	QUIT=1 kernel/wgnet/tests/run_qemu.sh $(BMNETWG_TEST)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer \
-	  $(BMNETWG_TEST)/peer.state $(BMNETWG_TEST)/run
+bmnet-wg-test: $(BMNETWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer
+	$(BMNETWG_TEST)/wg_peer genconf $(BMNETWG_TEST)/wg.conf $(BMNETWG_TEST)/peer.state
+	QUIT=1 kernel/wgnet/tests/run_qemu.sh $(BMNETWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg.conf \
+	  $(BMNETWG_TEST)/wg_peer $(BMNETWG_TEST)/peer.state $(BMNETWG_TEST)/run

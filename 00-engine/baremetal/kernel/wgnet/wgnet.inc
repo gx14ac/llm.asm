@@ -10,7 +10,9 @@
 ; puts, bs, sys_table, ST_RUNTIME_SERVICES, and the net/ stack. It must still
 ; be in UEFI boot services when wg_start runs (AllocatePages, GetTime).
 ;
-;   wg_start  load and start; [wg_up] = 1 on success. After net_stack_init.
+;   wg_start  read the configuration from \EFI\NET\WG.CONF on the boot
+;             volume, load and start; [wg_up] = 1 on success. After
+;             net_stack_init.
 ;   wg_poll   run WireGuard and hand what it decrypted to the stack. Called
 ;             from net_poll_rx_only, so the tunnel moves only as often as
 ;             the stack polls for frames.
@@ -22,7 +24,15 @@
 ; ============================================================================
 
 %define WG_BS_ALLOCATE_PAGES 40
+%define WG_BS_HANDLE_PROTOCOL 152
 %define WG_RT_GET_TIME       24
+%define WG_LOADED_IMAGE_DEVICE 24       ; EFI_LOADED_IMAGE_PROTOCOL.DeviceHandle
+%define WG_SFS_OPEN_VOLUME   8
+%define WG_FILE_OPEN         8          ; EFI_FILE_PROTOCOL
+%define WG_FILE_CLOSE        16
+%define WG_FILE_READ         32
+%define WG_FILE_MODE_READ    1
+%define WG_CONF_CAP          4096       ; the file must be smaller
 %define WG_EFI_LOADER_CODE   1
 %ifndef WG_HEAP_BYTES
 %define WG_HEAP_BYTES (64 << 20)        ; noisetun's heap; its pools are capped
@@ -99,6 +109,9 @@ wg_start:
     push r12
     push r13
     mov byte [wg_up],0
+    call wg_read_conf
+    test eax,eax
+    jz .no_conf
     lea rbx,[wg_blob]
     mov rax,'WGNETBLB'
     cmp [rbx],rax
@@ -178,11 +191,15 @@ wg_start:
     mov [rdi+WGE_PUTS],rax
     lea rax,[net_udp_send]
     mov [rdi+WGE_UDP_SEND],rax
-    lea rax,[wg_conf]
+    lea rax,[wg_conf_buf]
     mov [rdi+WGE_CONF],rax
-    mov qword [rdi+WGE_CONF_LEN],wg_conf_end-wg_conf
+    mov eax,[wg_conf_len]
+    mov [rdi+WGE_CONF_LEN],rax
     mov rax,[wg_fn+WG_FN_INIT]
     call wg_ccall
+    push rax
+    call wg_wipe_conf                   ; it held the private key
+    pop rax
     test eax,eax
     jnz .refused
 
@@ -203,6 +220,9 @@ wg_start:
     call nl
     mov eax,1
     jmp .ret
+.no_conf:
+    say k_wg_no_conf
+    jmp .fail
 .bad_blob:
     say k_wg_bad_blob
     jmp .fail
@@ -212,11 +232,94 @@ wg_start:
 .refused:
     say k_wg_refused
 .fail:
+    call wg_wipe_conf
     xor eax,eax
 .ret:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; wg_read_conf() -> eax = bytes read into wg_conf_buf, 0 if there is no usable
+; file. Reads \EFI\NET\WG.CONF from the volume this image was started from,
+; through firmware's file system driver.
+; ----------------------------------------------------------------------------
+wg_read_conf:
+    push rbx
+    push r12
+    mov dword [wg_conf_len],0
+    mov rdi,[image_handle]
+    lea rsi,[wg_loaded_image_guid]
+    lea rdx,[wg_tmp]
+    boot_call WG_BS_HANDLE_PROTOCOL
+    test rax,rax
+    jnz .none
+    mov rax,[wg_tmp]
+    mov rdi,[rax+WG_LOADED_IMAGE_DEVICE]
+    lea rsi,[wg_sfs_guid]
+    lea rdx,[wg_tmp]
+    boot_call WG_BS_HANDLE_PROTOCOL
+    test rax,rax
+    jnz .none
+    mov rdi,[wg_tmp]
+    lea rsi,[wg_tmp]
+    mov rax,[rdi+WG_SFS_OPEN_VOLUME]
+    call efi_call
+    test rax,rax
+    jnz .none
+    mov rbx,[wg_tmp]                    ; the volume's root directory
+    mov rdi,rbx
+    lea rsi,[wg_tmp]
+    lea rdx,[wg_conf_path]
+    mov ecx,WG_FILE_MODE_READ
+    xor r8d,r8d
+    mov rax,[rbx+WG_FILE_OPEN]
+    call efi_call
+    mov r12,rax
+    mov rdi,rbx
+    mov rax,[rbx+WG_FILE_CLOSE]
+    mov rbx,[wg_tmp]                    ; the file, if it opened
+    call efi_call
+    test r12,r12
+    jnz .none
+    mov qword [wg_tmp],WG_CONF_CAP
+    mov rdi,rbx
+    lea rsi,[wg_tmp]
+    lea rdx,[wg_conf_buf]
+    mov rax,[rbx+WG_FILE_READ]
+    call efi_call
+    mov r12,rax
+    mov rdi,rbx
+    mov rax,[rbx+WG_FILE_CLOSE]
+    call efi_call
+    test r12,r12
+    jnz .none
+    mov rax,[wg_tmp]
+    cmp rax,WG_CONF_CAP                 ; a full buffer may be a cut file
+    jae .none
+    mov [wg_conf_len],eax
+    jmp .ret
+.none:
+    xor eax,eax
+.ret:
+    pop r12
+    pop rbx
+    ret
+
+; wg_wipe_conf(): clear the configuration text. Keeps rax.
+wg_wipe_conf:
+    push rax
+    push rcx
+    push rdi
+    lea rdi,[wg_conf_buf]
+    mov ecx,WG_CONF_CAP
+    xor eax,eax
+    rep stosb
+    mov dword [wg_conf_len],0
+    pop rdi
+    pop rcx
+    pop rax
     ret
 
 ; ----------------------------------------------------------------------------
