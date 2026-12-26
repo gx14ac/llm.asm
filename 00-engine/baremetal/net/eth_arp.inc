@@ -859,6 +859,9 @@ net_stack_init:
     say k_net_dhcp_start
     call net_dhcp_acquire
     call net_print_status
+%ifdef NET_WG
+    call wg_launch                      ; kernel/wgnet: the tunnel, if one was prepared
+%endif
     mov eax,1
     pop r12
     pop rbx

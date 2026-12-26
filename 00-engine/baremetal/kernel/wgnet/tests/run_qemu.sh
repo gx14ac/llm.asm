@@ -10,10 +10,14 @@
 # reads it.
 #
 #   TIMEOUT   seconds to wait for the handshake (default 90)
+#   VOLUME    a directory whose files are also put on the boot volume
 #   AFTER     a shell command run on the host once the peer has finished and
 #             before QEMU stops; "{log}" is replaced by the serial log's path.
 #             Its exit status is added to this script's.
 #   QUIT=1    then type q on the image's console and require a clean reset
+#   WG_PORT, HTTP_PORT   the host ports forwarded to the image's UDP port
+#             51820 and TCP port 8080 (default 51820 and 18080), to run
+#             beside another image
 #   OVMF_CODE, OVMF_VARS   firmware; default: the pair QEMU ships
 #
 # The guest reaches the host as 10.0.2.2 (QEMU user networking), so the
@@ -38,6 +42,7 @@ vars=${OVMF_VARS:-$share/edk2-i386-vars.fd}
 
 mkdir -p "$work/esp/EFI/BOOT" "$work/esp/EFI/NET"
 cp "$efi" "$work/esp/EFI/BOOT/BOOTX64.EFI"
+[ -z "${VOLUME:-}" ] || cp -R "$VOLUME"/. "$work/esp/"
 if [ "$conf" = - ]; then rm -f "$work/esp/EFI/NET/WG.CONF"; else cp "$conf" "$work/esp/EFI/NET/WG.CONF"; fi
 cp "$vars" "$work/vars.fd" && chmod u+w "$work/vars.fd"
 log=$work/qemu.log
@@ -47,7 +52,7 @@ mkfifo "$work/console.in"
 
 qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 2G -smp 1 -display none -vga std \
     -serial stdio -monitor none -no-reboot \
-    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=udp:127.0.0.1:51820-:51820 \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:${HTTP_PORT:-18080}-:8080,hostfwd=udp:127.0.0.1:${WG_PORT:-51820}-:51820 \
     -device e1000,netdev=n0,mac=52:54:00:12:34:56 \
     -object filter-dump,id=pcap0,netdev=n0,file="$work/net.pcap" \
     -drive if=pflash,unit=0,format=raw,readonly=on,file="$code" \
@@ -67,7 +72,7 @@ done
 
 rc=0
 # shellcheck disable=SC2086
-"$peer_bin" run "$state" "$wait_s" $token || rc=1
+WG_PEER_ENDPOINT=127.0.0.1:${WG_PORT:-51820} "$peer_bin" run "$state" "$wait_s" $token || rc=1
 
 if [ -n "${AFTER:-}" ]; then
     after=$(echo "$AFTER" | sed "s|{log}|$log|g")

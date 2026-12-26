@@ -746,6 +746,13 @@ int wgnet_init(wgnet_env_t *env)
         say("wgnet: wg_bare_init failed");
         return -1;
     }
+    /* Computes the handshake's starting hash and chaining key. Without it
+     * they are zero: two such ends still agree with each other, and with no
+     * other WireGuard. */
+    if (wg_init() != WG_OK) {
+        say("wgnet: wg_init failed");
+        return -1;
+    }
 
     int uapi_len = parse_conf(g_env.conf, g_env.conf_len);
     if (uapi_len < 0) {

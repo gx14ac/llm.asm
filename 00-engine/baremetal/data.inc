@@ -293,6 +293,9 @@ k_m2_exp:   db ` exp=`,0
 %include "hal/net_pci_ids.inc"
 %include "net/net_data.inc"
 %include "net/web_ui.inc"
+%ifdef NET_WG
+%include "kernel/wgnet/wgnet_data.inc"
+%endif
 align 256, db 0
 m2_sass_hello:
     S_S2R           R0, SR_TID_X, CTRL_WR(0, 1)

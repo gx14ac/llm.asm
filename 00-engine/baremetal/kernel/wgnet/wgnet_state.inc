@@ -1,6 +1,12 @@
 ; kernel/wgnet: uninitialised state.
 reserve_align 16
-wg_base:        resq 1                  ; where the blob was loaded
+wg_base:        resq 1                  ; the blob, C's stack, the heap
+wg_blob_span:   resq 1                  ; the blob's part, whole pages
+wg_stack_top:   resq 1
+wg_depth:       resd 1                  ; calls into the blob now running
+wg_prep:        resb 1                  ; WG_PREP_*
+wg_have_time:   resb 1
+reserve_align 8
 wg_fn:          resq WG_FN_COUNT        ; the blob's entry points
 wg_env:         resb WGE_SIZE
 wg_efi_time:    resb 16

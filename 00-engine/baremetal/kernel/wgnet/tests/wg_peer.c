@@ -19,6 +19,16 @@
  *   wg_peer run <peer.state> [<seconds to wait for the handshake> [<token>]]
  *       Exit status 0 if all three checks pass. <token> is the bearer
  *       token the image prints on its console ("NET: Bearer ...").
+ *   wg_peer http <peer.state> <token or -> <path> [<JSON body>]
+ *       By hand: one request to the image's API through the tunnel, GET or,
+ *       with a body, POST. Prints the answer's body; exit status 0 for 2xx.
+ *   wg_peer ctl <peer.state> <line>...
+ *       By hand: one control request, e.g. "get=1", or "set=1" and the
+ *       lines of a UAPI set. Prints the answer.
+ *       Both start the handshake themselves.
+ *
+ * WG_PEER_ENDPOINT is where the host reaches the image's UDP port (default
+ * 127.0.0.1:51820, QEMU's forward): for http, ctl and run's second peer.
  *
  * Addresses: the image is 10.77.0.2/24, this end 10.77.0.1, and the image
  * reaches this end at 10.0.2.2 (the host, as QEMU's user network shows it).
@@ -47,12 +57,13 @@
 #define PEER_IP  0x0a4d0001u /* 10.77.0.1 */
 #define PEER2_IP 0x0a4d0003u /* 10.77.0.3 */
 #define HTTP_PORT 8080
-#define OUR_PORT  40000
 #define CTL_PORT  51821
 
 /* The end that packets are sent from and read at: its TUN and address. */
 static wg_channel_tun_t *g_tun;
 static uint32_t g_self = PEER_IP;
+static uint16_t g_port = 40000; /* our TCP port */
+static uint32_t g_isn = 0x1000;  /* our first sequence number */
 
 static void log_line(void *ctx, wg_log_level_t level, const char *fmt, ...)
 {
@@ -190,7 +201,7 @@ static void send_tcp(uint32_t seq, uint32_t ack, uint8_t flags, const void *data
         fprintf(stderr, "  tx seq=%u ack=%u flags=%02x len=%zu\n", seq, ack, flags, n);
 
     memset(tcp, 0, 20);
-    put16(tcp, OUR_PORT);
+    put16(tcp, g_port);
     put16(tcp + 2, HTTP_PORT);
     put32(tcp + 4, seq);
     put32(tcp + 8, ack);
@@ -214,19 +225,17 @@ static void send_tcp(uint32_t seq, uint32_t ack, uint8_t flags, const void *data
 #define TCP_PSH 0x08
 #define TCP_ACK 0x10
 
-static bool check_http(const char *token)
+/* One HTTP request on a new connection, which the image closes after its
+ * answer. The answer, headers included, is left NUL-terminated in out;
+ * false if the connection was reset or did not close in time. */
+static bool http_request(const char *req, size_t req_len, char *out, size_t cap, size_t *out_len,
+                         int wait_s)
 {
-    char req[512];
-    int req_len = snprintf(req, sizeof(req),
-                           "GET /v1/models HTTP/1.1\r\nHost: 10.77.0.2:8080\r\n"
-                           "%s%s%sConnection: close\r\n\r\n",
-                           token ? "Authorization: Bearer " : "", token ? token : "",
-                           token ? "\r\n" : "");
-    static char body[65536];
+    char *body = out;
     size_t got = 0;
-    uint32_t seq = 0x1000, rcv = 0;
+    uint32_t seq = g_isn, rcv = 0;
     bool open = false, done = false;
-    time_t deadline = time(NULL) + 20;
+    time_t deadline = time(NULL) + wait_s;
 
     send_tcp(seq, 0, TCP_SYN, NULL, 0);
     while (!done) {
@@ -254,7 +263,7 @@ static bool check_http(const char *token)
         bool sum_ok = fold(sum16(tcp, total - ihl, sum16(pseudo, 12, 0))) == 0;
 
         if (!sum_ok || (tcp[0] << 8 | tcp[1]) != HTTP_PORT ||
-            (tcp[2] << 8 | tcp[3]) != OUR_PORT) {
+            (tcp[2] << 8 | tcp[3]) != g_port) {
             free(r);
             continue;
         }
@@ -262,8 +271,9 @@ static bool check_http(const char *token)
             fprintf(stderr, "  rx seq=%u ack=%u flags=%02x len=%zu (expect seq %u)\n", their_seq,
                     get32(tcp + 8), flags, n, rcv);
         if (flags & TCP_RST) {
-            printf("FAIL http: connection reset\n");
             free(r);
+            body[got] = '\0';
+            *out_len = got;
             return false;
         }
         if (!open) {
@@ -271,14 +281,14 @@ static bool check_http(const char *token)
                 open = true;
                 seq++;
                 rcv = their_seq + 1;
-                send_tcp(seq, rcv, TCP_ACK | TCP_PSH, req, (size_t)req_len);
+                send_tcp(seq, rcv, TCP_ACK | TCP_PSH, req, req_len);
                 seq += (uint32_t)req_len;
             }
             free(r);
             continue;
         }
         if (their_seq == rcv) {
-            if (n && got + n < sizeof(body)) {
+            if (n && got + n < cap) {
                 memcpy(body + got, tcp + off, n);
                 got += n;
             }
@@ -294,9 +304,24 @@ static bool check_http(const char *token)
     }
 
     body[got] = '\0';
+    *out_len = got;
+    return done;
+}
+
+static bool check_http(const char *token)
+{
+    char req[512];
+    int req_len = snprintf(req, sizeof(req),
+                           "GET /v1/models HTTP/1.1\r\nHost: 10.77.0.2:8080\r\n"
+                           "%s%s%sConnection: close\r\n\r\n",
+                           token ? "Authorization: Bearer " : "", token ? token : "",
+                           token ? "\r\n" : "");
+    static char body[65536];
+    size_t got = 0;
+    bool done = http_request(req, (size_t)req_len, body, sizeof(body), &got, 20);
     bool ok = done && strncmp(body, "HTTP/1.1 200", 12) == 0 && strstr(body, "\"data\"");
     printf("%s http: GET /v1/models at 10.77.0.2:8080 through the tunnel, %zu bytes%s\n",
-           ok ? "PASS" : "FAIL", got, done ? "" : ", connection not closed");
+           ok ? "PASS" : "FAIL", got, done ? "" : ", connection not closed or reset");
     if (!ok && got)
         printf("---\n%.400s\n---\n", body);
     return ok;
@@ -355,6 +380,13 @@ static void hex32(char out[65], const uint8_t in[32]);
 static void log_line(void *ctx, wg_log_level_t level, const char *fmt, ...);
 
 /* guest_pub: the image's public key in hex. */
+/* Where the host reaches the image's UDP port. */
+static const char *image_endpoint(void)
+{
+    const char *ep = getenv("WG_PEER_ENDPOINT");
+    return ep ? ep : "127.0.0.1:51820";
+}
+
 static bool check_control(const char *guest_pub)
 {
     char reply[2048], req[512], pub2[65], sec2[65];
@@ -396,9 +428,9 @@ static bool check_control(const char *guest_pub)
     wg_device_t *dev2;
     char cfg[512];
     int n = snprintf(cfg, sizeof(cfg),
-                     "private_key=%s\npublic_key=%s\nendpoint=127.0.0.1:51820\n"
+                     "private_key=%s\npublic_key=%s\nendpoint=%s\n"
                      "allowed_ip=10.77.0.2/32\npersistent_keepalive_interval=1\n",
-                     sec2, guest_pub);
+                     sec2, guest_pub, image_endpoint());
     if (wg_channel_tun_create(&tun2, WG_DEFAULT_MTU) != WG_OK ||
         wg_std_bind_new(&bind2) != WG_OK)
         return false;
@@ -490,33 +522,39 @@ static int genconf(const char *conf_path, const char *state_path, int port)
     return 0;
 }
 
-static int run(const char *state_path, int wait_s, const char *token)
+static char g_cfg[2048];
+
+/* Starts this end from its state file, plus extra peer lines, and waits
+ * for a handshake with the image. */
+static wg_device_t *start(const char *state_path, const char *extra, int wait_s, bool quiet)
 {
-    static char cfg[1024];
     FILE *f = fopen(state_path, "r");
     if (!f) {
         perror(state_path);
-        return 1;
+        return NULL;
     }
-    size_t n = fread(cfg, 1, sizeof(cfg) - 1, f);
+    size_t n = fread(g_cfg, 1, sizeof(g_cfg) - 256, f);
     fclose(f);
+    n += (size_t)snprintf(g_cfg + n, sizeof(g_cfg) - n, "%s", extra);
 
     wg_std_bind_t *bind;
     wg_device_t *dev;
     if (wg_channel_tun_create(&g_tun, WG_DEFAULT_MTU) != WG_OK ||
         wg_std_bind_new(&bind) != WG_OK)
-        return 1;
+        return NULL;
     wg_tun_ops_t tun_ops = wg_channel_tun_ops(g_tun);
     wg_bind_ops_t bind_ops = wg_std_bind_ops(bind);
     wg_logger_t logger = {.log = log_line};
     if (wg_device_new(&dev, &tun_ops, &bind_ops, &logger) != WG_OK ||
-        wg_uapi_set(dev, cfg, n) != WG_OK || wg_device_up(dev) != WG_OK) {
-        fprintf(stderr, "could not start the device\n");
-        return 1;
+        wg_uapi_set(dev, g_cfg, n) != WG_OK || wg_device_up(dev) != WG_OK) {
+        fprintf(stderr, "could not start the device (is another peer using the UDP port?)\n");
+        return NULL;
     }
 
-    printf("waiting for the image to handshake (up to %d s)\n", wait_s);
-    fflush(stdout);
+    if (!quiet) {
+        printf("waiting for the image to handshake (up to %d s)\n", wait_s);
+        fflush(stdout);
+    }
     bool shook = false;
     for (time_t end = time(NULL) + wait_s; time(NULL) < end && !shook;) {
         wg_peer_stats_t st[4];
@@ -527,7 +565,95 @@ static int run(const char *state_path, int wait_s, const char *token)
         else
             usleep(200000);
     }
-    printf("%s handshake\n", shook ? "PASS" : "FAIL");
+    if (!quiet)
+        printf("%s handshake\n", shook ? "PASS" : "FAIL");
+    if (!shook) {
+        if (quiet)
+            fprintf(stderr, "no handshake with the image in %d s\n", wait_s);
+        wg_device_close(dev);
+        return NULL;
+    }
+    return dev;
+}
+
+/* By hand: the image keeps the session of whoever spoke to it last, so this
+ * end starts a new handshake itself instead of waiting for the image's. */
+static wg_device_t *start_by_hand(const char *state_path)
+{
+    char extra[128];
+    snprintf(extra, sizeof(extra), "endpoint=%s\npersistent_keepalive_interval=1\n",
+             image_endpoint());
+    g_port = (uint16_t)(20000 + randombytes_uniform(40000));
+    g_isn = randombytes_random();
+    return start(state_path, extra, 15, true);
+}
+
+static int by_hand_http(const char *state_path, const char *token, const char *path,
+                        const char *json)
+{
+    static char req[16384], ans[1 << 20];
+    int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: 10.77.0.2:8080\r\n",
+                     json ? "POST" : "GET", path);
+    if (strcmp(token, "-") != 0)
+        n += snprintf(req + n, sizeof(req) - (size_t)n, "Authorization: Bearer %s\r\n", token);
+    if (json)
+        n += snprintf(req + n, sizeof(req) - (size_t)n,
+                      "Content-Type: application/json\r\nContent-Length: %zu\r\n", strlen(json));
+    n += snprintf(req + n, sizeof(req) - (size_t)n, "Connection: close\r\n\r\n%s",
+                  json ? json : "");
+    if (n >= 1300) { /* send_tcp sends the request as one segment */
+        fprintf(stderr, "the request is %d bytes; this client sends at most 1300\n", n);
+        return 2;
+    }
+
+    wg_device_t *dev = start_by_hand(state_path);
+    if (!dev)
+        return 1;
+    size_t got = 0;
+    bool done = http_request(req, (size_t)n, ans, sizeof(ans), &got, 120);
+    wg_device_close(dev);
+
+    const char *body = strstr(ans, "\r\n\r\n");
+    if (!got || !body) {
+        fprintf(stderr, "no answer from the image%s\n", done ? "" : " (connection reset or timed out)");
+        return 1;
+    }
+    fprintf(stderr, "%.*s\n", (int)strcspn(ans, "\r"), ans); /* the status line */
+    printf("%s\n", body + 4);
+    return strncmp(ans, "HTTP/1.1 2", 10) == 0 ? 0 : 1;
+}
+
+static int by_hand_ctl(const char *state_path, int nlines, char **lines)
+{
+    char req[1300], reply[2048];
+    size_t n = 0;
+    for (int i = 0; i < nlines; i++) {
+        if (n + strlen(lines[i]) + 3 > sizeof(req)) {
+            fprintf(stderr, "the request is too long for one datagram\n");
+            return 2;
+        }
+        n += (size_t)sprintf(req + n, "%s\n", lines[i]);
+    }
+    sprintf(req + n, "\n");
+
+    wg_device_t *dev = start_by_hand(state_path);
+    if (!dev)
+        return 1;
+    bool ok = control(req, reply, sizeof(reply));
+    wg_device_close(dev);
+    if (!ok) {
+        fprintf(stderr, "no answer: only the image's control peer gets one\n");
+        return 1;
+    }
+    fputs(reply, stdout);
+    return strstr(reply, "errno=0\n") ? 0 : 1;
+}
+
+static int run(const char *state_path, int wait_s, const char *token)
+{
+    wg_device_t *dev = start(state_path, "", wait_s, false);
+    bool shook = dev != NULL;
+    const char *cfg = g_cfg;
     char guest_pub[65] = "";
     const char *pk = strstr(cfg, "public_key=");
     if (pk)
@@ -537,20 +663,27 @@ static int run(const char *state_path, int wait_s, const char *token)
     ok = ok && check_http(token);
     ok = ok && check_control(guest_pub);
     fflush(stdout);
-    wg_device_close(dev);
+    if (dev)
+        wg_device_close(dev);
     return ok ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
-    if (sodium_init() < 0)
+    if (wg_init() != WG_OK) /* the handshake constants; see wgnet.c */
         return 1;
     if (argc >= 4 && strcmp(argv[1], "genconf") == 0)
         return genconf(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 51821);
     if (argc >= 3 && strcmp(argv[1], "run") == 0)
         return run(argv[2], argc > 3 ? atoi(argv[3]) : 120, argc > 4 ? argv[4] : NULL);
+    if (argc >= 5 && strcmp(argv[1], "http") == 0)
+        return by_hand_http(argv[2], argv[3], argv[4], argc > 5 ? argv[5] : NULL);
+    if (argc >= 4 && strcmp(argv[1], "ctl") == 0)
+        return by_hand_ctl(argv[2], argc - 3, argv + 3);
     fprintf(stderr, "usage: %s genconf <guest.conf> <peer.state> [<udp port>]\n"
-                    "       %s run <peer.state> [<seconds> [<token>]]\n",
-            argv[0], argv[0]);
+                    "       %s run <peer.state> [<seconds> [<token>]]\n"
+                    "       %s http <peer.state> <token or -> <path> [<JSON body>]\n"
+                    "       %s ctl <peer.state> <line>...\n",
+            argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }

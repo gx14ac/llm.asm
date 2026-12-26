@@ -121,12 +121,12 @@ entry:
     mov rax,[bs]
     mov [net_snp_bs],rax
     call acpi_pm_timer
+%ifdef NET_WG
+    call wg_prepare                     ; net_stack_init starts the tunnel; without
+%endif                                  ; it the image still serves
     call net_stack_init
     test eax,eax
     jz .hold
-%ifdef NET_WG
-    call wg_start                       ; without the tunnel the image still serves
-%endif
     lea rdi,[mock_generate]
     call http_register_engine
     say k_serving

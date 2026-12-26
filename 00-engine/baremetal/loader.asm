@@ -1,4 +1,12 @@
 %include "efi_header.inc"
+%ifdef NET_WG
+; kernel/wgnet: a WireGuard interface under the IPv4 layer. A TCP segment
+; must fit the tunnel: its MTU of 1420 less the IPv4 and TCP headers.
+%define TCP_MSS 1380
+%define WG_IMAGE_HANDLE handle
+%define WG_SYS_TABLE system_table
+%include "kernel/wgnet/wgnet_hooks.inc"
+%endif
 %define EFI_ERROR 0x8000000000000000
 %define UC_BITS 0x18
 %define WC_BITS 0x80
@@ -274,6 +282,9 @@ entry:
     jns .xhci_dma_ok
     mov qword [xhci_dma_pa],0
 .xhci_dma_ok:
+%ifdef NET_WG
+    call wg_prepare                     ; the tunnel's file, clock and memory
+%endif
     ; Allocate page tables before the final memory-map transaction.
     xor edi,edi
     mov esi,2
@@ -612,6 +623,9 @@ check_model:
 %include "net/tcp.inc"
 %define HTTP_HAS_FB 1
 %include "net/http_openai.inc"
+%ifdef NET_WG
+%include "kernel/wgnet/wgnet.inc"
+%endif
 %include "drivers/nvidia_ga10x/r610_rpc.asm"
 %include "drivers/nvidia_ga10x/radix3.asm"
 %include "drivers/nvidia_ga10x/vbios_fwsec.asm"

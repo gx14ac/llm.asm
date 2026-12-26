@@ -64,3 +64,32 @@ bmnet-wg-test: $(BMNETWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer
 	$(BMNETWG_TEST)/wg_peer genconf $(BMNETWG_TEST)/wg.conf $(BMNETWG_TEST)/peer.state
 	QUIT=1 kernel/wgnet/tests/run_qemu.sh $(BMNETWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg.conf \
 	  $(BMNETWG_TEST)/wg_peer $(BMNETWG_TEST)/peer.state $(BMNETWG_TEST)/run
+
+# The same interface in loader.asm, the image that leaves UEFI boot services
+# and drives the NIC itself: add NASMFLAGS="-DNET_WG -Ibuild/bmnet-wg/inc/"
+# to any loader target. The test boots it with no GPU, model or NVIDIA
+# firmware (tests/loader_standins.py) and runs the same checks.
+LOADERWG := build/loader-wg-test
+.PHONY: loader-wg-test
+$(LOADERWG)/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc drivers/nvidia_ga10x/* tests/*.inc) $(NET_DEPS) \
+		$(wildcard kernel/wgnet/*.inc) kernel/wgnet/tests/loader_standins.py $(BMNETWG)/wgnet.bin
+	mkdir -p $(LOADERWG)/inc
+	test ! -e build/manifest.inc -a ! -e build/ga102_blobs.inc   # the stand-ins must be the ones found
+	python3 kernel/wgnet/tests/loader_standins.py $(LOADERWG)/inc $(LOADERWG)/volume
+	cp $(BMNETWG)/wgnet.bin $(LOADERWG)/inc/wgnet.bin
+	nasm -Wall -Werror -w-reloc-abs-dword -w-reloc-abs-qword -DGPU_TARGET_GA10X -DFAST_DEV -DNET_WG \
+	  -I$(LOADERWG)/inc/ -f bin $< -o $@
+
+loader-wg-test: $(LOADERWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer
+	$(BMNETWG_TEST)/wg_peer genconf $(LOADERWG)/wg.conf $(LOADERWG)/peer.state
+	VOLUME=$(LOADERWG)/volume kernel/wgnet/tests/run_qemu.sh $(LOADERWG)/BOOTX64.EFI $(LOADERWG)/wg.conf \
+	  $(BMNETWG_TEST)/wg_peer $(LOADERWG)/peer.state $(LOADERWG)/run
+
+# Either image left running in QEMU with its console on the terminal, and a
+# wireproxy configuration for the host's end (kernel/wgnet/tests/play.sh).
+.PHONY: bmnet-wg-play loader-wg-play
+bmnet-wg-play: $(BMNETWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer
+	kernel/wgnet/tests/play.sh $(BMNETWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer $(BMNETWG_TEST)/play
+
+loader-wg-play: $(LOADERWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer
+	VOLUME=$(LOADERWG)/volume kernel/wgnet/tests/play.sh $(LOADERWG)/BOOTX64.EFI $(BMNETWG_TEST)/wg_peer $(LOADERWG)/play

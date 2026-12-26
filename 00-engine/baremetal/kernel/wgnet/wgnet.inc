@@ -7,20 +7,28 @@
 ; packets between it and net/ (the hooks are kernel/wgnet/wgnet_hooks.inc).
 ;
 ; The including image defines NET_WG and provides: efi_call, boot_call, say,
-; puts, bs, sys_table, ST_RUNTIME_SERVICES, and the net/ stack. It must still
-; be in UEFI boot services when wg_start runs (AllocatePages, GetTime).
+; puts, nl, print_dec, bs, and the net/ stack; its image handle and system
+; table are WG_IMAGE_HANDLE and WG_SYS_TABLE (default image_handle and
+; sys_table).
 ;
-;   wg_start  read the configuration from \EFI\NET\WG.CONF on the boot
-;             volume, load and start; [wg_up] = 1 on success. After
-;             net_stack_init.
+;   wg_prepare  everything that needs firmware: read the configuration from
+;               \EFI\NET\WG.CONF on the boot volume, read the wall clock,
+;               take the memory. The image calls it once, in UEFI boot
+;               services, before net_stack_init.
+;   wg_launch   load the blob into that memory and start it; [wg_up] = 1 on
+;               success. Called by net_stack_init once the stack has its
+;               address, whoever calls that and whether or not boot
+;               services are still there; does nothing a second time.
 ;   wg_poll   run WireGuard and hand what it decrypted to the stack. Called
 ;             from net_poll_rx_only, so the tunnel moves only as often as
 ;             the stack polls for frames.
 ;   wg_stop   close the device (the blob's memory is not returned).
 ;
-; The blob's code follows the System V ABI and uses SSE; it is entered with
-; a 16-byte aligned stack through wg_ccall. Nothing here may run from an
-; interrupt handler.
+; The blob's code follows the System V ABI and uses SSE. It is entered
+; through wg_ccall, on a stack of its own, with the caller's SSE state saved;
+; what it calls back (the clock, the console, net_udp_send) goes through
+; thunks that keep the registers C expects kept. Nothing here may run from
+; an interrupt handler.
 ; ============================================================================
 
 %define WG_BS_ALLOCATE_PAGES 40
@@ -34,6 +42,21 @@
 %define WG_FILE_MODE_READ    1
 %define WG_CONF_CAP          4096       ; the file must be smaller
 %define WG_EFI_LOADER_CODE   1
+%define WG_ST_RUNTIME_SERVICES 88
+%ifndef WG_IMAGE_HANDLE
+%define WG_IMAGE_HANDLE image_handle
+%endif
+%ifndef WG_SYS_TABLE
+%define WG_SYS_TABLE sys_table
+%endif
+%define WG_STACK_BYTES (256 << 10)      ; the stack C runs on, outside fibers
+; wg_prep: what wg_prepare found
+%define WG_PREP_NONE    0               ; it did not run
+%define WG_PREP_READY   1
+%define WG_PREP_NO_CONF 2
+%define WG_PREP_NO_MEM  3
+%define WG_PREP_BAD_BLOB 4
+%define WG_PREP_DONE    5               ; wg_launch has run
 %ifndef WG_HEAP_BYTES
 %define WG_HEAP_BYTES (64 << 20)        ; noisetun's heap; its pools are capped
 %endif
@@ -68,17 +91,52 @@
 
 %define WG_R_X86_64_RELATIVE 8
 
-; wg_ccall: call the C function at rax with the stack aligned for it. The
-; arguments are already in the System V registers. Caller-saved registers
-; are not preserved.
+; wg_ccall: call the C function at rax. The arguments are already in the
+; System V registers. Caller-saved general registers are not preserved; the
+; x87 and SSE state is, since the callers are assembly that may hold values
+; there. The outermost call moves to the blob's own stack: the including
+; image's may be small. (A call made while C is already running - the stack
+; handing WireGuard a packet from inside net_udp_send - stays where it is.)
 wg_ccall:
     push rbp
     mov rbp,rsp
+    cmp dword [wg_depth],0
+    jne .on_stack
+    mov rsp,[wg_stack_top]
+.on_stack:
+    inc dword [wg_depth]
     and rsp,-16
+    sub rsp,512
+    fxsave64 [rsp]
     cld
     call rax
+    fxrstor64 [rsp]
+    dec dword [wg_depth]
     leave
     ret
+
+; What the blob calls back, as System V functions: rbx, rbp and r12-r15 kept.
+%macro wg_host_thunk 2
+%1:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    cld
+    call %2
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+%endmacro
+wg_host_thunk wg_h_now_ms, net_now_ms
+wg_host_thunk wg_h_puts, puts
+wg_host_thunk wg_h_udp_send, net_udp_send
 
 %macro wg_save 0
     push rcx
@@ -102,32 +160,100 @@ wg_ccall:
 %endmacro
 
 ; ----------------------------------------------------------------------------
-; wg_start() -> eax = 1 started / 0 not
+; wg_prepare(): [wg_prep] = what it found. Prints nothing; wg_launch reports.
 ; ----------------------------------------------------------------------------
-wg_start:
+wg_prepare:
     push rbx
     push r12
-    push r13
     mov byte [wg_up],0
+    mov byte [wg_prep],WG_PREP_NO_CONF
     call wg_read_conf
     test eax,eax
-    jz .no_conf
+    jz .ret
+    mov byte [wg_prep],WG_PREP_BAD_BLOB
     lea rbx,[wg_blob]
     mov rax,'WGNETBLB'
     cmp [rbx],rax
-    jne .bad_blob
+    jne .ret
     mov r12,[rbx+WGB_MEM_END]           ; bytes the blob occupies once loaded
+    add r12,4095
+    and r12,-4096
+    mov [wg_blob_span],r12
 
-    ; One allocation: the blob, then noisetun's heap. Loader code, because
-    ; firmware may map loader data as not executable.
-    lea rdx,[r12+WG_HEAP_BYTES+4095]
+    ; One allocation: the blob, C's stack, noisetun's heap. Loader code,
+    ; because firmware may map loader data as not executable; either kind
+    ; stays this image's after ExitBootServices.
+    mov byte [wg_prep],WG_PREP_NO_MEM
+%ifdef QWEN35_ENGINE
+    mov ebx,8
+.alloc:
+%endif
+    lea rdx,[r12+WG_STACK_BYTES+WG_HEAP_BYTES]
     shr rdx,12
     xor edi,edi                         ; AllocateAnyPages
     mov esi,WG_EFI_LOADER_CODE
     lea rcx,[wg_base]
     boot_call WG_BS_ALLOCATE_PAGES
     test rax,rax
-    jnz .no_mem
+    jnz .ret
+%ifdef QWEN35_ENGINE
+    ; The engine's arena is mapped over these addresses, so memory that lies
+    ; there cannot be reached at its own address. Firmware rarely hands out
+    ; memory this low; if it does, keep it (so it is not offered again) and
+    ; take other memory.
+    mov rax,[wg_base]
+    cmp rax,Q35_ARENA_END
+    jae .placed
+    lea rax,[rax+r12+WG_STACK_BYTES+WG_HEAP_BYTES]
+    cmp rax,0x400000
+    jbe .placed
+    dec ebx
+    jnz .alloc
+    jmp .ret
+.placed:
+%endif
+
+    ; The wall clock, read once: WireGuard handshakes carry it, and a peer
+    ; refuses one that is not later than the last it took from this key.
+    mov rax,[WG_SYS_TABLE]
+    mov rax,[rax+WG_ST_RUNTIME_SERVICES]
+    mov rax,[rax+WG_RT_GET_TIME]
+    lea rdi,[wg_efi_time]
+    xor esi,esi
+    call efi_call
+    test rax,rax
+    setz [wg_have_time]
+    mov byte [wg_prep],WG_PREP_READY
+.ret:
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; wg_launch() -> eax = 1 started / 0 not
+; ----------------------------------------------------------------------------
+wg_launch:
+    movzx eax,byte [wg_up]
+    cmp byte [wg_prep],WG_PREP_NONE     ; nothing prepared: not this image's
+    je .quiet
+    cmp byte [wg_prep],WG_PREP_DONE     ; the stack was started again
+    jne .go
+.quiet:
+    ret
+.go:
+    push rbx
+    push r12
+    push r13
+    mov al,[wg_prep]
+    mov byte [wg_prep],WG_PREP_DONE
+    cmp al,WG_PREP_NO_CONF
+    je .no_conf
+    cmp al,WG_PREP_NO_MEM
+    je .no_mem
+    cmp al,WG_PREP_READY
+    jne .bad_blob
+    lea rbx,[wg_blob]
+    mov r12,[wg_blob_span]
     mov r13,[wg_base]
 
     mov rdi,r13                         ; clear it all (.bss), then the file's part
@@ -149,7 +275,7 @@ wg_start:
     cmp qword [rsi+8],WG_R_X86_64_RELATIVE
     jne .bad_blob
     mov rdi,[rsi]
-    cmp rdi,r12
+    cmp rdi,[rbx+WGB_MEM_END]
     jae .bad_blob
     mov rax,[rsi+16]
     add rax,r13
@@ -167,29 +293,22 @@ wg_start:
     cmp ecx,WG_FN_COUNT
     jb .entry
 
-    ; The wall clock, read once: WireGuard handshakes carry it, and a peer
-    ; refuses one that is not later than the last it took from this key.
-    mov rax,[sys_table]
-    mov rax,[rax+ST_RUNTIME_SERVICES]
-    mov rax,[rax+WG_RT_GET_TIME]
-    lea rdi,[wg_efi_time]
-    xor esi,esi
-    call efi_call
-    lea rcx,[wg_efi_time]
-    test rax,rax
-    jz .have_time
-    xor ecx,ecx
-.have_time:
+    lea rax,[r13+r12+WG_STACK_BYTES]    ; the stack grows down to the blob
+    mov [wg_stack_top],rax
     lea rdi,[wg_env]
-    mov [rdi+WGE_EFI_TIME],rcx
-    lea rax,[r13+r12]
     mov [rdi+WGE_HEAP],rax
     mov qword [rdi+WGE_HEAP_LEN],WG_HEAP_BYTES
-    lea rax,[net_now_ms]
+    xor ecx,ecx
+    cmp byte [wg_have_time],0
+    je .no_time
+    lea rcx,[wg_efi_time]
+.no_time:
+    mov [rdi+WGE_EFI_TIME],rcx
+    lea rax,[wg_h_now_ms]
     mov [rdi+WGE_NOW_MS],rax
-    lea rax,[puts]
+    lea rax,[wg_h_puts]
     mov [rdi+WGE_PUTS],rax
-    lea rax,[net_udp_send]
+    lea rax,[wg_h_udp_send]
     mov [rdi+WGE_UDP_SEND],rax
     lea rax,[wg_conf_buf]
     mov [rdi+WGE_CONF],rax
@@ -249,7 +368,7 @@ wg_read_conf:
     push rbx
     push r12
     mov dword [wg_conf_len],0
-    mov rdi,[image_handle]
+    mov rdi,[WG_IMAGE_HANDLE]
     lea rsi,[wg_loaded_image_guid]
     lea rdx,[wg_tmp]
     boot_call WG_BS_HANDLE_PROTOCOL
@@ -324,8 +443,9 @@ wg_wipe_conf:
 
 ; ----------------------------------------------------------------------------
 ; wg_poll(): let WireGuard run, feed what it decrypted to the IPv4 layer, and
-; let it run again so that the replies leave in the same tick. Caller-saved
-; registers are not preserved.
+; let it run again so that the replies leave in the same tick. Keeps every
+; general register and the flags: it runs at the end of net_poll_rx_only,
+; whose callers are assembly and may count on what that routine leaves alone.
 ; ----------------------------------------------------------------------------
 wg_poll:
     cmp byte [wg_up],0
@@ -333,7 +453,10 @@ wg_poll:
     cmp byte [wg_in_poll],0             ; never from inside itself
     jne .ret
     mov byte [wg_in_poll],1
+    pushfq
+    push rax
     push rbx
+    wg_save
     mov rax,[wg_fn+WG_FN_POLL]
     call wg_ccall
     mov ebx,64
@@ -353,7 +476,10 @@ wg_poll:
 .flush:
     mov rax,[wg_fn+WG_FN_POLL]
     call wg_ccall
+    wg_restore
     pop rbx
+    pop rax
+    popfq
     mov byte [wg_in_poll],0
 .ret:
     ret
